@@ -17,6 +17,16 @@ namespace Scene
 							   int32_t accessorIndex,
 							   std::vector<uint32_t> &out);
 
+	// An unsigned integer accessor (UNSIGNED_BYTE, UNSIGNED_SHORT or UNSIGNED_INT) of this many components, as
+	// skin joint indices are.
+	bool ReadAccessorAsUInts(const tg3_model &model,
+							 int32_t accessorIndex,
+							 int32_t expectedNumComponents,
+							 std::vector<uint32_t> &out);
+
+	// The skin influences a vertex has at most (JOINTS_0 / WEIGHTS_0).
+	static constexpr uint32_t kMaxVertexInfluences = 4;
+
 	struct Meshlet
 	{
 		uint32_t vertexOffset;
@@ -89,6 +99,23 @@ namespace Scene
 			return indices;
 		}
 
+		// JOINTS_0 and WEIGHTS_0 read correctly, so a skin can deform the primitive.
+		bool HasSkinWeights() const
+		{
+			return !joints.empty();
+		}
+
+		// kMaxVertexInfluences per vertex: indices into the skin's joints, and their weights, which sum to 1.
+		const std::vector<uint16_t> &GetJoints() const
+		{
+			return joints;
+		}
+
+		const std::vector<float> &GetWeights() const
+		{
+			return weights;
+		}
+
 		const std::vector<Meshlet> &GetMeshlets() const
 		{
 			return meshlets;
@@ -109,12 +136,15 @@ namespace Scene
 	private:
 		void GenerateTangents();
 		void GenerateTangentsFromNormals();
+		void ReadSkinWeights(const tg3_model &model, const tg3_primitive &prim);
 
 		std::vector<float> positions;
 		std::vector<float> texCoord0;
 		std::vector<float> normals;
 		std::vector<float> tangents;  // vec4: xyz + w handedness sign
 		std::vector<uint32_t> indices;
+		std::vector<uint16_t> joints; // kMaxVertexInfluences per vertex, empty without a skin's attributes
+		std::vector<float> weights;
 
 		std::vector<Meshlet> meshlets;
 		std::vector<uint32_t> meshletVertices;

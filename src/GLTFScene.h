@@ -51,6 +51,17 @@ namespace Scene
 		float outerConeAngle;
 	};
 
+	// A glTF skin: the joint nodes that deform the meshes of the nodes that use it, each with the matrix that takes
+	// the mesh from its bind pose into that joint's space.
+	struct Skin
+	{
+		std::string name;
+		int32_t skeleton; // the node the joints hang from, or -1
+		std::vector<int32_t> joints; // nodes
+		// Per joint, 12 floats in the ComposeTRS layout (identity when the file gives none).
+		std::vector<float> inverseBindMatrices;
+	};
+
 	class GLTFScene
 	{
 	public:
@@ -87,6 +98,14 @@ namespace Scene
 		size_t GetAnimationCount() const
 		{
 			return animations.size();
+		}
+		const Skin &GetSkin(size_t index) const
+		{
+			return skins[index];
+		}
+		size_t GetSkinCount() const
+		{
+			return skins.size();
 		}
 		const Camera &GetCamera(size_t index) const
 		{
@@ -188,6 +207,7 @@ namespace Scene
 		std::vector<Instance> nodes;
 		std::vector<int32_t> parents; // per node
 		std::vector<Animation> animations;
+		std::vector<Skin> skins;
 		std::vector<Camera> cameras;
 		std::vector<PunctualLight> lights;
 	};

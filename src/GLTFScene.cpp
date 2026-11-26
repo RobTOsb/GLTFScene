@@ -1,6 +1,8 @@
 #include "GLTFScene.h"
 #include "tiny_gltf_v3.h"
 
+#include <algorithm>
+
 namespace Scene
 {
 	static std::string GetDirectory(const char *filename)
@@ -194,9 +196,53 @@ namespace Scene
 			light.outerConeAngle = (float) srcLight.spot.outer_cone_angle;
 		}
 
-		if (model.skins_count > 0)
-			fprintf(stderr, "%u skin(s) ignored: skinning is not supported, so skinned meshes stay in their bind pose\n",
-					model.skins_count);
+		scene.skins.clear();
+		scene.skins.reserve(model.skins_count);
+		for (size_t k = 0; k < model.skins_count; ++k)
+		{
+			const tg3_skin &srcSkin = model.skins[k];
+			Skin &skin = scene.skins.emplace_back();
+			if (srcSkin.name.data)
+				skin.name.assign(srcSkin.name.data, srcSkin.name.len);
+			skin.skeleton =
+					srcSkin.skeleton >= 0 && (uint32_t) srcSkin.skeleton < model.nodes_count ? srcSkin.skeleton : -1;
+			skin.joints.assign(srcSkin.joints, srcSkin.joints + srcSkin.joints_count);
+			for (int32_t &joint: skin.joints)
+			{
+				if (joint < 0 || (uint32_t) joint >= model.nodes_count)
+				{
+					fprintf(stderr, "Skin '%s' has an invalid joint node %d\n", skin.name.c_str(), joint);
+					joint = -1;
+				}
+			}
+
+			// glTF's are column-major 4x4s for column vectors: read the upper 3x3 row by row for the row-vector
+			// convention, the translation from the 4th column (see Instance's constructor).
+			static const float identity[12] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0 };
+			skin.inverseBindMatrices.resize(skin.joints.size() * 12);
+			std::vector<float> matrices;
+			const bool read = srcSkin.inverse_bind_matrices >= 0 &&
+							  ReadAccessorAsFloat(model, srcSkin.inverse_bind_matrices, 16, matrices) &&
+							  matrices.size() >= skin.joints.size() * 16;
+			if (srcSkin.inverse_bind_matrices >= 0 && !read)
+				fprintf(stderr, "Skin '%s' has unreadable inverse bind matrices, using identities\n", skin.name.c_str());
+			for (size_t j = 0; j < skin.joints.size(); ++j)
+			{
+				float *out = &skin.inverseBindMatrices[j * 12];
+				if (!read)
+				{
+					std::copy(identity, identity + 12, out);
+					continue;
+				}
+				const float *m = &matrices[j * 16];
+				for (int r = 0; r < 3; ++r)
+				{
+					for (int c = 0; c < 3; ++c)
+						out[r * 4 + c] = m[r * 4 + c];
+					out[r * 4 + 3] = m[12 + r];
+				}
+			}
+		}
 
 		tg3_model_free(&model);
 		tg3_error_stack_free(&errors);

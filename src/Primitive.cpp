@@ -127,6 +127,62 @@ namespace Scene
 		return true;
 	}
 
+	bool ReadAccessorAsUInts(const tg3_model &model,
+							 int32_t accessorIndex,
+							 int32_t expectedNumComponents,
+							 std::vector<uint32_t> &out)
+	{
+		if (accessorIndex < 0 || (uint32_t) accessorIndex >= model.accessors_count)
+			return false;
+
+		const tg3_accessor &acc = model.accessors[accessorIndex];
+		if (acc.buffer_view < 0 || (uint32_t) acc.buffer_view >= model.buffer_views_count)
+			return false;
+
+		const tg3_buffer_view &bv = model.buffer_views[acc.buffer_view];
+		if (bv.buffer < 0 || (uint32_t) bv.buffer >= model.buffers_count)
+			return false;
+
+		const tg3_buffer &buf = model.buffers[bv.buffer];
+
+		const int32_t numComponents = tg3_num_components(acc.type);
+		const int32_t componentSize = tg3_component_size(acc.component_type);
+		const int32_t stride = tg3_accessor_byte_stride(&acc, &bv);
+		if (numComponents != expectedNumComponents || componentSize < 0 || stride <= 0)
+			return false;
+
+		const uint8_t *base = buf.data.data + bv.byte_offset + acc.byte_offset;
+
+		out = std::vector<uint32_t>((size_t) acc.count * numComponents);
+
+		for (uint64_t i = 0; i < acc.count; ++i)
+		{
+			const uint8_t *elem = base + i * stride;
+			for (int32_t c = 0; c < numComponents; ++c)
+			{
+				const uint8_t *compPtr = elem + c * componentSize;
+				uint32_t value = 0;
+				switch (acc.component_type)
+				{
+					case TG3_COMPONENT_TYPE_UNSIGNED_BYTE:
+						value = *compPtr;
+						break;
+					case TG3_COMPONENT_TYPE_UNSIGNED_SHORT:
+						value = *reinterpret_cast<const uint16_t *>(compPtr);
+						break;
+					case TG3_COMPONENT_TYPE_UNSIGNED_INT:
+						value = *reinterpret_cast<const uint32_t *>(compPtr);
+						break;
+					default:
+						return false;
+				}
+				out[(size_t) i * numComponents + c] = value;
+			}
+		}
+
+		return true;
+	}
+
 	static int32_t FindAttribute(const tg3_primitive &prim, const char *attrName)
 	{
 		for (uint32_t i = 0; i < prim.attributes_count; ++i)
@@ -163,6 +219,8 @@ namespace Scene
 			normals.clear();
 			return;
 		}
+
+		ReadSkinWeights(model, prim);
 
 		// The material's UV set and KHR_texture_transform, baked in here so the renderer needs neither.
 		// Before the tangents, which then follow the transformed UVs as normal maps expect.
@@ -216,6 +274,53 @@ namespace Scene
 		BuildMeshlets();
 	}
 
+	// JOINTS_0 and WEIGHTS_0, the first four influences of each vertex. More sets (JOINTS_1...) are left out, and
+	// the weights are renormalised over the four kept, as exporters do not always make them sum to 1.
+	void Primitive::ReadSkinWeights(const tg3_model &model, const tg3_primitive &prim)
+	{
+		const int32_t jointsAccessor = FindAttribute(prim, "JOINTS_0");
+		const int32_t weightsAccessor = FindAttribute(prim, "WEIGHTS_0");
+		if (jointsAccessor < 0 && weightsAccessor < 0)
+			return;
+
+		const size_t vertexCount = GetVertexCount();
+		std::vector<uint32_t> sourceJoints;
+		std::vector<float> sourceWeights;
+		if (!ReadAccessorAsUInts(model, jointsAccessor, kMaxVertexInfluences, sourceJoints) ||
+			!ReadAccessorAsFloat(model, weightsAccessor, kMaxVertexInfluences, sourceWeights) ||
+			sourceJoints.size() != vertexCount * kMaxVertexInfluences ||
+			sourceWeights.size() != vertexCount * kMaxVertexInfluences)
+		{
+			fprintf(stderr, "Primitive has missing or invalid JOINTS_0 / WEIGHTS_0, so no skin can deform it\n");
+			return;
+		}
+		if (FindAttribute(prim, "JOINTS_1") >= 0)
+			fprintf(stderr, "Primitive has more than %u joint influences per vertex, only the first %u are used\n",
+					kMaxVertexInfluences, kMaxVertexInfluences);
+
+		joints.resize(vertexCount * kMaxVertexInfluences);
+		weights.resize(vertexCount * kMaxVertexInfluences);
+		for (size_t v = 0; v < vertexCount; ++v)
+		{
+			float sum = 0.0f;
+			for (uint32_t i = 0; i < kMaxVertexInfluences; ++i)
+			{
+				const size_t k = v * kMaxVertexInfluences + i;
+				// A joint index that does not fit 16 bits is out of any real skin, so its weight is dropped.
+				const bool fits = sourceJoints[k] <= UINT16_MAX;
+				joints[k] = fits ? (uint16_t) sourceJoints[k] : 0;
+				weights[k] = fits ? std::max(sourceWeights[k], 0.0f) : 0.0f;
+				sum += weights[k];
+			}
+			// A vertex no joint holds follows the first joint fully.
+			for (uint32_t i = 0; i < kMaxVertexInfluences; ++i)
+			{
+				const size_t k = v * kMaxVertexInfluences + i;
+				weights[k] = sum > 0.0f ? weights[k] / sum : (i == 0 ? 1.0f : 0.0f);
+			}
+		}
+	}
+
 	// Without UVs there is no texture-space direction to follow, so any tangent
 	// perpendicular to the normal will do (Duff et al. 2017, "Building an
 	// Orthonormal Basis, Revisited"). It only orients normal maps and
@@ -266,10 +371,21 @@ namespace Scene
 		std::vector<float> cornerPositions(cornerCount * 3);
 		std::vector<float> cornerNormals(cornerCount * 3);
 		std::vector<float> cornerUVs(cornerCount * 2);
+		// The skin influences go along, so that a vertex split at a UV seam keeps its joints, and so that two
+		// vertices alike but for their influences stay apart.
+		const bool skinned = HasSkinWeights();
+		constexpr uint32_t n = kMaxVertexInfluences;
+		std::vector<uint16_t> cornerJoints(skinned ? cornerCount * n : 0);
+		std::vector<float> cornerWeights(skinned ? cornerCount * n : 0);
 
 		for (size_t i = 0; i < cornerCount; ++i)
 		{
 			uint32_t v = indices[i];
+			if (skinned)
+			{
+				std::copy_n(&joints[v * n], n, &cornerJoints[i * n]);
+				std::copy_n(&weights[v * n], n, &cornerWeights[i * n]);
+			}
 
 			cornerPositions[i * 3 + 0] = positions[v * 3 + 0];
 			cornerPositions[i * 3 + 1] = positions[v * 3 + 1];
@@ -301,16 +417,18 @@ namespace Scene
 		// match on position/normal/uv but disagree on tangent (UV seams)
 		// become distinct vertices, and `indices` is rebuilt to reference
 		// them correctly.
-		meshopt_Stream streams[4] = {
+		meshopt_Stream streams[6] = {
 				{ cornerPositions.data(), 3 * sizeof(float), 3 * sizeof(float) },
 				{ cornerNormals.data(), 3 * sizeof(float), 3 * sizeof(float) },
 				{ cornerUVs.data(), 2 * sizeof(float), 2 * sizeof(float) },
 				{ cornerTangents.data(), 4 * sizeof(float), 4 * sizeof(float) },
+				{ cornerJoints.data(), n * sizeof(uint16_t), n * sizeof(uint16_t) },
+				{ cornerWeights.data(), n * sizeof(float), n * sizeof(float) },
 		};
 
 		std::vector<uint32_t> remap(cornerCount);
-		size_t uniqueVertexCount =
-				meshopt_generateVertexRemapMulti(remap.data(), nullptr, cornerCount, cornerCount, streams, 4);
+		size_t uniqueVertexCount = meshopt_generateVertexRemapMulti(
+				remap.data(), nullptr, cornerCount, cornerCount, streams, skinned ? 6 : 4);
 
 		std::vector<float> newPositions(uniqueVertexCount * 3);
 		std::vector<float> newNormals(uniqueVertexCount * 3);
@@ -323,6 +441,13 @@ namespace Scene
 		meshopt_remapVertexBuffer(newUVs.data(), cornerUVs.data(), cornerCount, 2 * sizeof(float), remap.data());
 		meshopt_remapVertexBuffer(newTangents.data(), cornerTangents.data(), cornerCount, 4 * sizeof(float), remap.data());
 		meshopt_remapIndexBuffer(newIndices.data(), nullptr, cornerCount, remap.data());
+		if (skinned)
+		{
+			joints.resize(uniqueVertexCount * n);
+			weights.resize(uniqueVertexCount * n);
+			meshopt_remapVertexBuffer(joints.data(), cornerJoints.data(), cornerCount, n * sizeof(uint16_t), remap.data());
+			meshopt_remapVertexBuffer(weights.data(), cornerWeights.data(), cornerCount, n * sizeof(float), remap.data());
+		}
 
 		positions = std::move(newPositions);
 		normals = std::move(newNormals);

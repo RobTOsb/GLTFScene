@@ -92,6 +92,13 @@ namespace Scene
 			return lightIndex;
 		}
 
+		// The skin that deforms this node's mesh (GLTFScene::GetSkin), or -1. A skinned mesh ignores the node's
+		// own transform: its joints place it.
+		int32_t GetSkinIndex() const
+		{
+			return skinIndex;
+		}
+
 		const float *GetWorldMatrix() const
 		{
 			return worldMatrix;
@@ -181,6 +188,7 @@ namespace Scene
 		int32_t meshIndex;
 		int32_t cameraIndex;
 		int32_t lightIndex;
+		int32_t skinIndex;
 		bool hasMatrix;
 
 		float rotation[4];
