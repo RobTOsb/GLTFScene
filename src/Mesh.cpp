@@ -10,6 +10,8 @@ namespace Scene
 		for (size_t p = 0; p < srcMesh.primitives_count; ++p)
 			primitives.emplace_back(model, srcMesh.primitives[p]);
 
+		weights.assign(srcMesh.weights, srcMesh.weights + srcMesh.weights_count);
+
 		if (srcMesh.name.data)
 			name.assign(srcMesh.name.data, srcMesh.name.len);
 	}

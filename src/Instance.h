@@ -2,6 +2,7 @@
 
 #include <stdint.h>
 #include <string>
+#include <vector>
 
 struct tg3_node;
 
@@ -130,6 +131,12 @@ namespace Scene
 			return scale;
 		}
 
+		// The morph target weights of the node's mesh, which override the mesh's own; empty when the node gives none.
+		const std::vector<float> &GetMorphWeights() const
+		{
+			return morphWeights;
+		}
+
 		// The node gave its local transform as a matrix, which animations cannot target.
 		bool HasMatrix() const
 		{
@@ -190,6 +197,7 @@ namespace Scene
 		int32_t lightIndex;
 		int32_t skinIndex;
 		bool hasMatrix;
+		std::vector<float> morphWeights;
 
 		float rotation[4];
 		float translation[3];

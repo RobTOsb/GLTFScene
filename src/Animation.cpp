@@ -53,10 +53,11 @@ namespace Scene
 						 const float *times,
 						 const float *values,
 						 uint32_t keyCount,
+						 uint32_t components,
 						 float time,
-						 float out[4])
+						 float *out)
 	{
-		const uint32_t n = AnimationPathComponents(path);
+		const uint32_t n = components;
 		const uint32_t stride = AnimationValuesPerKey(interpolation) * n;
 		// A cubic spline's value sits between its tangents.
 		const uint32_t valueOffset = interpolation == AnimationInterpolation::CubicSpline ? n : 0;
@@ -105,7 +106,7 @@ namespace Scene
 			}
 		}
 
-		if (path == AnimationPath::Rotation)
+		if (path == AnimationPath::Rotation && n == 4)
 			Normalise4(out);
 	}
 
@@ -123,6 +124,8 @@ namespace Scene
 				channel.path = AnimationPath::Rotation;
 			else if (pathName == "scale")
 				channel.path = AnimationPath::Scale;
+			else if (pathName == "weights")
+				channel.path = AnimationPath::Weights;
 			else
 			{
 				fprintf(stderr, "Animation '%s': channel %u animates '%s', which is not supported\n", name.c_str(), c,
@@ -142,10 +145,17 @@ namespace Scene
 									: interpolation == "CUBICSPLINE" ? AnimationInterpolation::CubicSpline
 																	 : AnimationInterpolation::Linear;
 
-			const uint32_t n = AnimationPathComponents(channel.path);
-			if (!ReadAccessorAsFloat(model, sampler.input, 1, channel.times) ||
-				!ReadAccessorAsFloat(model, sampler.output, (int32_t) n, channel.values) || channel.times.empty() ||
-				channel.values.size() != channel.times.size() * n * AnimationValuesPerKey(channel.interpolation))
+			// Weights are scalars, as many per key as the mesh has morph targets.
+			const bool weights = channel.path == AnimationPath::Weights;
+			const int32_t accessorComponents = weights ? 1 : (int32_t) AnimationPathComponents(channel.path);
+			const bool read = ReadAccessorAsFloat(model, sampler.input, 1, channel.times) &&
+							  ReadAccessorAsFloat(model, sampler.output, accessorComponents, channel.values) &&
+							  !channel.times.empty();
+			const size_t perKey = read ? channel.times.size() * AnimationValuesPerKey(channel.interpolation) : 0;
+			channel.components = !read ? 0
+								 : weights ? (uint32_t) (channel.values.size() / perKey)
+										   : AnimationPathComponents(channel.path);
+			if (!read || channel.components == 0 || channel.values.size() != perKey * channel.components)
 			{
 				fprintf(stderr, "Animation '%s': channel %u's keys could not be read\n", name.c_str(), c);
 				continue;

@@ -12,6 +12,50 @@
 
 namespace Scene
 {
+	namespace
+	{
+		// One component as a float: integers as normalised, as morph target deltas and animated rotations may be.
+		bool ComponentAsFloat(int32_t componentType, const uint8_t *component, float &value)
+		{
+			switch (componentType)
+			{
+				case TG3_COMPONENT_TYPE_FLOAT:
+					value = *reinterpret_cast<const float *>(component);
+					return true;
+				case TG3_COMPONENT_TYPE_UNSIGNED_BYTE:
+					value = *component / 255.0f;
+					return true;
+				case TG3_COMPONENT_TYPE_UNSIGNED_SHORT:
+					value = *reinterpret_cast<const uint16_t *>(component) / 65535.0f;
+					return true;
+				case TG3_COMPONENT_TYPE_BYTE:
+					value = std::max(*reinterpret_cast<const int8_t *>(component) / 127.0f, -1.0f);
+					return true;
+				case TG3_COMPONENT_TYPE_SHORT:
+					value = std::max(*reinterpret_cast<const int16_t *>(component) / 32767.0f, -1.0f);
+					return true;
+				default:
+					return false;
+			}
+		}
+
+		// The bytes a buffer view holds from offset on, or null when they are not all there.
+		const uint8_t *BufferViewData(const tg3_model &model, int32_t bufferView, uint64_t offset, uint64_t bytes)
+		{
+			if (bufferView < 0 || (uint32_t) bufferView >= model.buffer_views_count)
+				return nullptr;
+			const tg3_buffer_view &bv = model.buffer_views[bufferView];
+			if (bv.buffer < 0 || (uint32_t) bv.buffer >= model.buffers_count)
+				return nullptr;
+			const tg3_buffer &buf = model.buffers[bv.buffer];
+			if (bv.byte_offset + offset + bytes > buf.data.count)
+				return nullptr;
+			return buf.data.data + bv.byte_offset + offset;
+		}
+	} // namespace
+
+	// A sparse accessor starts from its buffer view, or from zeros without one, and then has its listed elements
+	// replaced (morph targets are often written this way, as most of their deltas are zero).
 	bool ReadAccessorAsFloat(const tg3_model &model,
 							 int32_t accessorIndex,
 							 int32_t expectedNumComponents,
@@ -21,57 +65,79 @@ namespace Scene
 			return false;
 
 		const tg3_accessor &acc = model.accessors[accessorIndex];
-		if (acc.buffer_view < 0 || (uint32_t) acc.buffer_view >= model.buffer_views_count)
+		const int32_t numComponents = tg3_num_components(acc.type);
+		const int32_t componentSize = tg3_component_size(acc.component_type);
+		if (numComponents != expectedNumComponents || componentSize <= 0)
 			return false;
 
-		const tg3_buffer_view &bv = model.buffer_views[acc.buffer_view];
-		if (bv.buffer < 0 || (uint32_t) bv.buffer >= model.buffers_count)
-			return false;
+		out.assign((size_t) acc.count * numComponents, 0.0f);
 
-		const tg3_buffer &buf = model.buffers[bv.buffer];
-
-		int32_t numComponents = tg3_num_components(acc.type);
-		int32_t componentSize = tg3_component_size(acc.component_type);
-		int32_t stride = tg3_accessor_byte_stride(&acc, &bv);
-
-		if (numComponents != expectedNumComponents || componentSize < 0 || stride <= 0)
-			return false;
-
-		const uint8_t *base = buf.data.data + bv.byte_offset + acc.byte_offset;
-
-		out = std::vector<float>((size_t) acc.count * numComponents);
-
-		for (uint64_t i = 0; i < acc.count; ++i)
+		if (acc.buffer_view >= 0)
 		{
-			const uint8_t *elem = base + i * stride;
-			for (int32_t c = 0; c < numComponents; ++c)
-			{
-				const uint8_t *compPtr = elem + c * componentSize;
-				float value = 0.0f;
+			if ((uint32_t) acc.buffer_view >= model.buffer_views_count)
+				return false;
+			const tg3_buffer_view &bv = model.buffer_views[acc.buffer_view];
+			const int32_t stride = tg3_accessor_byte_stride(&acc, &bv);
+			if (stride <= 0)
+				return false;
+			const uint64_t bytes = acc.count == 0 ? 0 : (acc.count - 1) * stride + numComponents * componentSize;
+			const uint8_t *base = BufferViewData(model, acc.buffer_view, acc.byte_offset, bytes);
+			if (base == nullptr)
+				return false;
 
-				switch (acc.component_type)
+			for (uint64_t i = 0; i < acc.count; ++i)
+			{
+				const uint8_t *elem = base + i * stride;
+				for (int32_t c = 0; c < numComponents; ++c)
 				{
-					case TG3_COMPONENT_TYPE_FLOAT:
-						value = *reinterpret_cast<const float *>(compPtr);
-						break;
+					if (!ComponentAsFloat(acc.component_type, elem + c * componentSize, out[(size_t) i * numComponents + c]))
+						return false;
+				}
+			}
+		}
+		else if (!acc.sparse.is_sparse)
+			return false;
+
+		if (acc.sparse.is_sparse && acc.sparse.count > 0)
+		{
+			const uint64_t count = (uint64_t) acc.sparse.count;
+			const int32_t indexSize = tg3_component_size(acc.sparse.indices.component_type);
+			const uint64_t elementSize = (uint64_t) numComponents * componentSize;
+			const uint8_t *indices =
+					indexSize > 0 ? BufferViewData(model, acc.sparse.indices.buffer_view, acc.sparse.indices.byte_offset,
+												   count * indexSize)
+								  : nullptr;
+			const uint8_t *values =
+					BufferViewData(model, acc.sparse.values.buffer_view, acc.sparse.values.byte_offset, count * elementSize);
+			if (indices == nullptr || values == nullptr)
+				return false;
+
+			for (uint64_t k = 0; k < count; ++k)
+			{
+				const uint8_t *indexPtr = indices + k * indexSize;
+				uint64_t index;
+				switch (acc.sparse.indices.component_type)
+				{
 					case TG3_COMPONENT_TYPE_UNSIGNED_BYTE:
-						value = *compPtr / 255.0f;
+						index = *indexPtr;
 						break;
 					case TG3_COMPONENT_TYPE_UNSIGNED_SHORT:
-						value = *reinterpret_cast<const uint16_t *>(compPtr) / 65535.0f;
+						index = *reinterpret_cast<const uint16_t *>(indexPtr);
 						break;
-					// Signed normalised, as animated rotations may be.
-					case TG3_COMPONENT_TYPE_BYTE:
-						value = std::max(*reinterpret_cast<const int8_t *>(compPtr) / 127.0f, -1.0f);
-						break;
-					case TG3_COMPONENT_TYPE_SHORT:
-						value = std::max(*reinterpret_cast<const int16_t *>(compPtr) / 32767.0f, -1.0f);
+					case TG3_COMPONENT_TYPE_UNSIGNED_INT:
+						index = *reinterpret_cast<const uint32_t *>(indexPtr);
 						break;
 					default:
 						return false;
 				}
-
-				out[(size_t) i * numComponents + c] = value;
+				if (index >= acc.count)
+					return false;
+				const uint8_t *elem = values + k * elementSize;
+				for (int32_t c = 0; c < numComponents; ++c)
+				{
+					if (!ComponentAsFloat(acc.component_type, elem + c * componentSize, out[index * numComponents + c]))
+						return false;
+				}
 			}
 		}
 
@@ -221,6 +287,7 @@ namespace Scene
 		}
 
 		ReadSkinWeights(model, prim);
+		ReadMorphTargets(model, prim);
 
 		// The material's UV set and KHR_texture_transform, baked in here so the renderer needs neither.
 		// Before the tangents, which then follow the transformed UVs as normal maps expect.
@@ -321,6 +388,56 @@ namespace Scene
 		}
 	}
 
+	// POSITION and NORMAL of each target. A target whose POSITION cannot be read drops all of them, as the animation
+	// weights index the targets by position in the list; an unreadable NORMAL is left at zero.
+	void Primitive::ReadMorphTargets(const tg3_model &model, const tg3_primitive &prim)
+	{
+		if (prim.targets_count == 0 || prim.targets == nullptr)
+			return;
+
+		const size_t vertexCount = GetVertexCount();
+		const size_t targetFloats = vertexCount * 3;
+		morphPositions.assign(prim.targets_count * targetFloats, 0.0f);
+		morphNormals.assign(prim.targets_count * targetFloats, 0.0f);
+		bool ignoredAttributes = false;
+		std::vector<float> deltas;
+		for (uint32_t t = 0; t < prim.targets_count; ++t)
+		{
+			const tg3_str_int_pair *attributes = prim.targets[t];
+			const uint32_t attributeCount = prim.target_attribute_counts ? prim.target_attribute_counts[t] : 0;
+			bool hasPosition = false;
+			for (uint32_t a = 0; attributes && a < attributeCount; ++a)
+			{
+				const bool position = tg3_str_equals_cstr(attributes[a].key, "POSITION");
+				const bool normal = tg3_str_equals_cstr(attributes[a].key, "NORMAL");
+				if (!position && !normal)
+				{
+					ignoredAttributes |= !tg3_str_equals_cstr(attributes[a].key, "TANGENT");
+					continue;
+				}
+				if (!ReadAccessorAsFloat(model, attributes[a].value, 3, deltas) || deltas.size() != targetFloats)
+				{
+					if (position)
+						break;
+					fprintf(stderr, "Primitive's morph target %u has an invalid NORMAL, so it does not bend normals\n", t);
+					continue;
+				}
+				std::copy(deltas.begin(), deltas.end(), (position ? morphPositions : morphNormals).begin() + t * targetFloats);
+				hasPosition |= position;
+			}
+			if (!hasPosition)
+			{
+				fprintf(stderr, "Primitive's morph target %u has no valid POSITION, so its targets are left out\n", t);
+				morphPositions.clear();
+				morphNormals.clear();
+				return;
+			}
+		}
+		if (ignoredAttributes)
+			fprintf(stderr, "Primitive's morph targets move attributes besides POSITION and NORMAL, which are left out\n");
+		morphTargetCount = prim.targets_count;
+	}
+
 	// Without UVs there is no texture-space direction to follow, so any tangent
 	// perpendicular to the normal will do (Duff et al. 2017, "Building an
 	// Orthonormal Basis, Revisited"). It only orients normal maps and
@@ -417,18 +534,27 @@ namespace Scene
 		// match on position/normal/uv but disagree on tangent (UV seams)
 		// become distinct vertices, and `indices` is rebuilt to reference
 		// them correctly.
-		meshopt_Stream streams[6] = {
+		meshopt_Stream streams[7] = {
 				{ cornerPositions.data(), 3 * sizeof(float), 3 * sizeof(float) },
 				{ cornerNormals.data(), 3 * sizeof(float), 3 * sizeof(float) },
 				{ cornerUVs.data(), 2 * sizeof(float), 2 * sizeof(float) },
 				{ cornerTangents.data(), 4 * sizeof(float), 4 * sizeof(float) },
-				{ cornerJoints.data(), n * sizeof(uint16_t), n * sizeof(uint16_t) },
-				{ cornerWeights.data(), n * sizeof(float), n * sizeof(float) },
 		};
+		size_t streamCount = 4;
+		if (skinned)
+		{
+			streams[streamCount++] = { cornerJoints.data(), n * sizeof(uint16_t), n * sizeof(uint16_t) };
+			streams[streamCount++] = { cornerWeights.data(), n * sizeof(float), n * sizeof(float) };
+		}
+		// With morph targets, the vertex each corner came from: two vertices alike at rest may part when morphed (a
+		// closed eyelid's), so they never weld, and each new vertex takes its deltas from its source.
+		const bool morphed = morphTargetCount > 0;
+		if (morphed)
+			streams[streamCount++] = { indices.data(), sizeof(uint32_t), sizeof(uint32_t) };
 
 		std::vector<uint32_t> remap(cornerCount);
-		size_t uniqueVertexCount = meshopt_generateVertexRemapMulti(
-				remap.data(), nullptr, cornerCount, cornerCount, streams, skinned ? 6 : 4);
+		size_t uniqueVertexCount =
+				meshopt_generateVertexRemapMulti(remap.data(), nullptr, cornerCount, cornerCount, streams, streamCount);
 
 		std::vector<float> newPositions(uniqueVertexCount * 3);
 		std::vector<float> newNormals(uniqueVertexCount * 3);
@@ -447,6 +573,23 @@ namespace Scene
 			weights.resize(uniqueVertexCount * n);
 			meshopt_remapVertexBuffer(joints.data(), cornerJoints.data(), cornerCount, n * sizeof(uint16_t), remap.data());
 			meshopt_remapVertexBuffer(weights.data(), cornerWeights.data(), cornerCount, n * sizeof(float), remap.data());
+		}
+
+		if (morphed)
+		{
+			std::vector<uint32_t> source(uniqueVertexCount);
+			meshopt_remapVertexBuffer(source.data(), indices.data(), cornerCount, sizeof(uint32_t), remap.data());
+			const size_t oldVertexCount = GetVertexCount();
+			auto remapDeltas = [&](std::vector<float> &deltas)
+			{
+				std::vector<float> remapped(morphTargetCount * uniqueVertexCount * 3);
+				for (uint32_t t = 0; t < morphTargetCount; ++t)
+					for (size_t v = 0; v < uniqueVertexCount; ++v)
+						std::copy_n(&deltas[(t * oldVertexCount + source[v]) * 3], 3, &remapped[(t * uniqueVertexCount + v) * 3]);
+				deltas = std::move(remapped);
+			};
+			remapDeltas(morphPositions);
+			remapDeltas(morphNormals);
 		}
 
 		positions = std::move(newPositions);

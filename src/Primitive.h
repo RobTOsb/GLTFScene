@@ -116,6 +116,24 @@ namespace Scene
 			return weights;
 		}
 
+		// The morph targets' POSITION and NORMAL deltas, GetMorphTargetCount() * GetVertexCount() * 3 floats each,
+		// target by target (zero where a target leaves the attribute out). Tangents are not morphed: they are
+		// generated, so a deformer makes them perpendicular to the morphed normal again.
+		uint32_t GetMorphTargetCount() const
+		{
+			return morphTargetCount;
+		}
+
+		const std::vector<float> &GetMorphPositions() const
+		{
+			return morphPositions;
+		}
+
+		const std::vector<float> &GetMorphNormals() const
+		{
+			return morphNormals;
+		}
+
 		const std::vector<Meshlet> &GetMeshlets() const
 		{
 			return meshlets;
@@ -137,6 +155,7 @@ namespace Scene
 		void GenerateTangents();
 		void GenerateTangentsFromNormals();
 		void ReadSkinWeights(const tg3_model &model, const tg3_primitive &prim);
+		void ReadMorphTargets(const tg3_model &model, const tg3_primitive &prim);
 
 		std::vector<float> positions;
 		std::vector<float> texCoord0;
@@ -145,6 +164,9 @@ namespace Scene
 		std::vector<uint32_t> indices;
 		std::vector<uint16_t> joints; // kMaxVertexInfluences per vertex, empty without a skin's attributes
 		std::vector<float> weights;
+		std::vector<float> morphPositions; // morphTargetCount * vertex count * 3
+		std::vector<float> morphNormals;
+		uint32_t morphTargetCount = 0;
 
 		std::vector<Meshlet> meshlets;
 		std::vector<uint32_t> meshletVertices;
